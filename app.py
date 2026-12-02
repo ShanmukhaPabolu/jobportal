@@ -55,20 +55,19 @@ resume_data_collection = db['resume_data'] # New collection for resume data
 saved_internships_collection = db['saved_internships']
 
 
-# --- ZOHO MAIL SMTP Configuration ---
-# IMPORTANT: Replace these with your actual Zoho email and the **Application-Specific Password**.
-# If your main Zoho password fails, you must generate an App Password in your Zoho security settings.
-SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "your_email@zohomail.com")
+# --- Standard SMTP Configuration ---
+SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", 587))
+SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").lower() == "true"
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "your_email@example.com")
 SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "your_app_password")
 
 def send_otp_email(receiver_email, otp_code):
-    # Zoho Mail SMTP Configuration using SSL
-    port = 465
-    # Use smtp.zoho.com (personal) or smtppro.zoho.com (organization)
-    smtp_server = "smtp.zoho.in" 
     context = ssl.create_default_context()
-    
+
     message = f"""\
+From: {SENDER_EMAIL}
+To: {receiver_email}
 Subject: PM Internship Portal OTP
 
 Your One-Time Password (OTP) is: {otp_code}
@@ -76,11 +75,20 @@ Your One-Time Password (OTP) is: {otp_code}
 This OTP is valid for 5 minutes. Do not share it with anyone.
 """
     try:
-        # Use smtplib.SMTP_SSL for port 465
-        with smtplib.SMTP_SSL(smtp_server, port, context=context) as server:
-            server.login(SENDER_EMAIL, SENDER_PASSWORD)
-            # The message must be converted to bytes for network transmission
-            server.sendmail(SENDER_EMAIL, receiver_email, message.encode('utf-8'))
+        if SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, context=context) as server:
+                if SENDER_EMAIL and SENDER_PASSWORD:
+                    server.login(SENDER_EMAIL, SENDER_PASSWORD)
+                server.sendmail(SENDER_EMAIL, receiver_email, message.encode('utf-8'))
+        else:
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+                server.ehlo()
+                if SMTP_USE_TLS:
+                    server.starttls(context=context)
+                    server.ehlo()
+                if SENDER_EMAIL and SENDER_PASSWORD:
+                    server.login(SENDER_EMAIL, SENDER_PASSWORD)
+                server.sendmail(SENDER_EMAIL, receiver_email, message.encode('utf-8'))
         return True
     except Exception as e:
         print(f"Failed to send email: {e}")
@@ -666,7 +674,9 @@ def logout():
 
 
 if __name__ == '__main__':
-    # This check ensures the webbrowser opens only once, preventing the duplicate tab issue.
-    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        webbrowser.open_new_tab('/')
-    app.run(debug=True)
+    port = int(os.environ.get("PORT", 5000))
+    is_production = "RENDER" in os.environ or "PORT" in os.environ
+    # This check ensures the webbrowser opens only once locally, preventing the duplicate tab issue.
+    if not is_production and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        webbrowser.open_new_tab(f'http://127.0.0.1:{port}/')
+    app.run(host='0.0.0.0', port=port, debug=not is_production)
