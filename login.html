@@ -917,6 +917,7 @@
                             I agree to the <a href="#">Terms of Service</a> and <a href="#">Privacy Policy</a>
                         </label>
                     </div>
+                    <div class="error-message" id="agreeTerms-error">You must agree to the terms and conditions</div>
                     <div class="checkbox-group">
                         <input type="checkbox" id="newsletter" class="checkbox">
                         <label for="newsletter" class="checkbox-label">
@@ -1138,11 +1139,12 @@
                     password: password.value 
                 })
             })
-            .then(response => {
-                if (!response.ok) {
+            .then(async response => {
+                const data = await response.json().catch(() => null);
+                if (!data) {
                     throw new Error(`HTTP error! status: ${response.status}`);
                 }
-                return response.json();
+                return data;
             })
             .then(data => {
                 if (data.success) {
@@ -1153,7 +1155,7 @@
                     document.getElementById('otpCode-error').classList.add('show');
                 } else {
                     // This is the correct place to display server-side error messages
-                    showError('loginPassword', data.message);
+                    showError('loginPassword', data.message || 'Sign in failed.');
                     scrollToFirstError();
                 }
             })
@@ -1297,10 +1299,18 @@
                     password: password.value 
                 })
             })
-            .then(response => response.json())
+            .then(async response => {
+                const data = await response.json().catch(() => null);
+                if (!data) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+                return data;
+            })
             .then(data => {
                 if (data.success) {
+                    const registeredEmail = email.value;
                     showLogin();
+                    document.getElementById('loginEmail').value = registeredEmail;
                     // Clear register form
                     document.getElementById('registerName').value = '';
                     document.getElementById('registerEmail').value = '';
@@ -1308,7 +1318,7 @@
                     document.getElementById('confirmPassword').value = '';
                     document.getElementById('agreeTerms').checked = false;
                 } else {
-                    showError('registerEmail', data.message);
+                    showError('registerEmail', data.message || 'Registration failed.');
                     scrollToFirstError();
                 }
             })

@@ -46,7 +46,7 @@ app = Flask(__name__)
 # MONGO_URI = "mongodb-srv://<username>:<password>@<cluster_address>/?retryWrites=true&w=majority"
 MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017/")
 DB_NAME = os.environ.get("DB_NAME", "pm_internship")
-client = MongoClient(MONGO_URI)
+client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=10000)
 db = client[DB_NAME]
 users_collection = db['users']
 otps_collection = db['otps']
@@ -76,12 +76,12 @@ This OTP is valid for 5 minutes. Do not share it with anyone.
 """
     try:
         if SMTP_PORT == 465:
-            with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, context=context) as server:
+            with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, context=context, timeout=15) as server:
                 if SENDER_EMAIL and SENDER_PASSWORD:
                     server.login(SENDER_EMAIL, SENDER_PASSWORD)
                 server.sendmail(SENDER_EMAIL, receiver_email, message.encode('utf-8'))
         else:
-            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
                 server.ehlo()
                 if SMTP_USE_TLS:
                     server.starttls(context=context)
@@ -91,7 +91,7 @@ This OTP is valid for 5 minutes. Do not share it with anyone.
                 server.sendmail(SENDER_EMAIL, receiver_email, message.encode('utf-8'))
         return True
     except Exception as e:
-        print(f"Failed to send email: {e}")
+        logging.error(f"Failed to send email via {SMTP_SERVER}:{SMTP_PORT}: {e}")
         return False
 
 # Gemini API configuration
@@ -429,63 +429,81 @@ def ai_page():
 
 @app.route('/api/register', methods=['POST'])
 def register():
-    data = request.get_json()
-    name = data.get('name')
-    email = data.get('email')
-    password = data.get('password')
+    data = request.get_json(silent=True) or {}
+    name = (data.get('name') or '').strip()
+    email = (data.get('email') or '').strip().lower()
+    password = data.get('password') or ''
 
-    if users_collection.find_one({'email': email}):
-        return jsonify({'success': False, 'message': 'Email already registered.'})
-    
-    hashed_password = generate_password_hash(password)
-    users_collection.insert_one({
-        'name': name,
-        'email': email,
-        'password': hashed_password
-    })
-    return jsonify({'success': True, 'message': 'Registration successful.'})
+    if not name or not email or not password:
+        return jsonify({'success': False, 'message': 'Name, email, and password are required.'}), 400
+
+    try:
+        if users_collection.find_one({'email': email}):
+            return jsonify({'success': False, 'message': 'Email already registered.'}), 409
+
+        hashed_password = generate_password_hash(password)
+        users_collection.insert_one({
+            'name': name,
+            'email': email,
+            'password': hashed_password
+        })
+        return jsonify({'success': True, 'message': 'Registration successful. Please sign in.'})
+    except Exception as e:
+        logging.error(f"Database error in /api/register: {e}")
+        return jsonify({'success': False, 'message': 'Database connection failed. Check MONGO_URI and MongoDB Atlas Network Access.'}), 500
 
 @app.route('/api/login', methods=['POST'])
 def login():
-    data = request.get_json()
-    email = data.get('email')
-    password = data.get('password')
-    
-    user = users_collection.find_one({'email': email})
-    
-    if not user or not check_password_hash(user['password'], password):
-        return jsonify({'success': False, 'message': 'Invalid email or password.'})
-    
-    otp_code = str(secrets.randbelow(900000) + 100000)
-    otps_collection.insert_one({
-        'email': email,
-        'otp': otp_code,
-        'expires_at': datetime.now() + timedelta(minutes=5)
-    })
-    
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
+    password = data.get('password') or ''
+
+    if not email or not password:
+        return jsonify({'success': False, 'message': 'Email and password are required.'}), 400
+
+    try:
+        user = users_collection.find_one({'email': email})
+
+        if not user or not check_password_hash(user['password'], password):
+            return jsonify({'success': False, 'message': 'Invalid email or password.'})
+
+        otp_code = str(secrets.randbelow(900000) + 100000)
+        otps_collection.insert_one({
+            'email': email,
+            'otp': otp_code,
+            'expires_at': datetime.now() + timedelta(minutes=5)
+        })
+    except Exception as e:
+        logging.error(f"Database error in /api/login: {e}")
+        return jsonify({'success': False, 'message': 'Database connection failed. Check MONGO_URI and MongoDB Atlas Network Access.'}), 500
+
     if send_otp_email(email, otp_code):
         return jsonify({'success': True, 'message': 'OTP sent to your email.', 'otp_flow': 'login'})
     else:
-        return jsonify({'success': False, 'message': 'Failed to send OTP.'})
+        return jsonify({'success': False, 'message': 'Failed to send OTP email. Check SMTP settings or Render SMTP port restrictions.'})
 
 @app.route('/api/verify-login-otp', methods=['POST'])
 def verify_login_otp():
-    data = request.get_json()
-    email = data.get('email')
-    otp_code = data.get('otp')
-    
-    otp_entry = otps_collection.find_one({
-        'email': email,
-        'otp': otp_code,
-        'expires_at': {'$gt': datetime.now()}
-    })
-    
-    if otp_entry:
-        user = users_collection.find_one({'email': email})
-        otps_collection.delete_many({'email': email})
-        return jsonify({'success': True, 'message': 'Login successful.', 'name': user['name'], 'email': user['email']})
-    else:
-        return jsonify({'success': False, 'message': 'Invalid or expired OTP.'})
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
+    otp_code = (data.get('otp') or '').strip()
+
+    try:
+        otp_entry = otps_collection.find_one({
+            'email': email,
+            'otp': otp_code,
+            'expires_at': {'$gt': datetime.now()}
+        })
+
+        if otp_entry:
+            user = users_collection.find_one({'email': email})
+            otps_collection.delete_many({'email': email})
+            return jsonify({'success': True, 'message': 'Login successful.', 'name': user['name'], 'email': user['email']})
+        else:
+            return jsonify({'success': False, 'message': 'Invalid or expired OTP.'})
+    except Exception as e:
+        logging.error(f"Database error in /api/verify-login-otp: {e}")
+        return jsonify({'success': False, 'message': 'Database error during OTP verification.'}), 500
 
 @app.route('/api/forgot-password', methods=['POST'])
 def forgot_password():
