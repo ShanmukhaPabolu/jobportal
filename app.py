@@ -55,7 +55,10 @@ resume_data_collection = db['resume_data'] # New collection for resume data
 saved_internships_collection = db['saved_internships']
 
 
-# --- Standard SMTP Configuration ---
+# --- Email Configuration (HTTPS APIs for Render Free Tier + Standard SMTP fallback) ---
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "").strip()
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+RESEND_FROM_EMAIL = os.environ.get("RESEND_FROM_EMAIL", "").strip()
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", 587))
 SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").lower() == "true"
@@ -63,17 +66,72 @@ SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "your_email@example.com")
 SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "your_app_password")
 
 def send_otp_email(receiver_email, otp_code):
-    context = ssl.create_default_context()
+    subject = "PM Internship Portal OTP"
+    body_text = (
+        f"Your One-Time Password (OTP) is: {otp_code}\n\n"
+        "This OTP is valid for 5 minutes. Do not share it with anyone.\n"
+    )
 
+    # 1. Brevo HTTP API (port 443 - works on Render Free Tier)
+    if BREVO_API_KEY:
+        try:
+            resp = requests.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": BREVO_API_KEY,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json={
+                    "sender": {"name": "PM Internship Portal", "email": SENDER_EMAIL},
+                    "to": [{"email": receiver_email}],
+                    "subject": subject,
+                    "textContent": body_text,
+                },
+                timeout=15,
+            )
+            if 200 <= resp.status_code < 300:
+                return True
+            logging.error(f"Brevo API error ({resp.status_code}): {resp.text}")
+            return False
+        except Exception as e:
+            logging.error(f"Brevo request failed: {e}")
+            return False
+
+    # 2. Resend HTTP API (port 443 - works on Render Free Tier)
+    if RESEND_API_KEY:
+        from_email = RESEND_FROM_EMAIL or "PM Internship Portal <onboarding@resend.dev>"
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {RESEND_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": from_email,
+                    "to": [receiver_email],
+                    "subject": subject,
+                    "text": body_text,
+                },
+                timeout=15,
+            )
+            if 200 <= resp.status_code < 300:
+                return True
+            logging.error(f"Resend API error ({resp.status_code}): {resp.text}")
+            return False
+        except Exception as e:
+            logging.error(f"Resend request failed: {e}")
+            return False
+
+    # 3. Standard SMTP fallback (local dev / paid Render plans)
+    context = ssl.create_default_context()
     message = f"""\
 From: {SENDER_EMAIL}
 To: {receiver_email}
-Subject: PM Internship Portal OTP
+Subject: {subject}
 
-Your One-Time Password (OTP) is: {otp_code}
-
-This OTP is valid for 5 minutes. Do not share it with anyone.
-"""
+{body_text}"""
     try:
         if SMTP_PORT == 465:
             with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, context=context, timeout=15) as server:
@@ -505,24 +563,41 @@ def verify_login_otp():
         logging.error(f"Database error in /api/verify-login-otp: {e}")
         return jsonify({'success': False, 'message': 'Database error during OTP verification.'}), 500
 
+@app.route('/health')
+def health_check():
+    provider = 'brevo' if BREVO_API_KEY else ('resend' if RESEND_API_KEY else 'smtp')
+    try:
+        client.admin.command('ping')
+        return jsonify({'status': 'ok', 'mongo': 'connected', 'email_provider': provider}), 200
+    except Exception as e:
+        logging.error(f"Health check MongoDB error: {e}")
+        return jsonify({'status': 'error', 'mongo': 'disconnected', 'email_provider': provider, 'detail': str(e)}), 500
+
 @app.route('/api/forgot-password', methods=['POST'])
 def forgot_password():
-    data = request.get_json()
-    email = data.get('email')
-    
-    user = users_collection.find_one({'email': email})
-    if not user:
-        return jsonify({'success': False, 'message': 'Email not registered.'})
-    
-    otp_code = str(secrets.randbelow(900000) + 100000)
-    otps_collection.delete_many({'email': email})
-    otps_collection.insert_one({
-        'email': email,
-        'otp': otp_code,
-        'expires_at': datetime.now() + timedelta(minutes=5),
-        'purpose': 'password_reset'
-    })
-    
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
+
+    if not email:
+        return jsonify({'success': False, 'message': 'Email is required.'}), 400
+
+    try:
+        user = users_collection.find_one({'email': email})
+        if not user:
+            return jsonify({'success': False, 'message': 'Email not registered.'})
+
+        otp_code = str(secrets.randbelow(900000) + 100000)
+        otps_collection.delete_many({'email': email})
+        otps_collection.insert_one({
+            'email': email,
+            'otp': otp_code,
+            'expires_at': datetime.now() + timedelta(minutes=5),
+            'purpose': 'password_reset'
+        })
+    except Exception as e:
+        logging.error(f"Database error in /api/forgot-password: {e}")
+        return jsonify({'success': False, 'message': 'Database connection failed.'}), 500
+
     if send_otp_email(email, otp_code):
         return jsonify({'success': True, 'message': 'OTP sent to your email.'})
     else:
@@ -530,49 +605,57 @@ def forgot_password():
 
 @app.route('/api/verify-forgot-password-otp', methods=['POST'])
 def verify_forgot_password_otp():
-    data = request.get_json()
-    email = data.get('email')
-    otp_code = data.get('otp')
-    new_password = data.get('new_password')
-    
-    otp_entry = otps_collection.find_one({
-        'email': email,
-        'otp': otp_code,
-        'expires_at': {'$gt': datetime.now()},
-        'purpose': 'password_reset'
-    })
-    
-    if otp_entry:
-        hashed_password = generate_password_hash(new_password)
-        users_collection.update_one(
-            {'email': email},
-            {'$set': {'password': hashed_password}}
-        )
-        otps_collection.delete_many({'email': email})
-        return jsonify({'success': True, 'message': 'Password reset successful.'})
-    else:
-        return jsonify({'success': False, 'message': 'Invalid or expired OTP.'})
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
+    otp_code = (data.get('otp') or '').strip()
+    new_password = data.get('new_password') or ''
+
+    try:
+        otp_entry = otps_collection.find_one({
+            'email': email,
+            'otp': otp_code,
+            'expires_at': {'$gt': datetime.now()},
+            'purpose': 'password_reset'
+        })
+
+        if otp_entry:
+            hashed_password = generate_password_hash(new_password)
+            users_collection.update_one(
+                {'email': email},
+                {'$set': {'password': hashed_password}}
+            )
+            otps_collection.delete_many({'email': email})
+            return jsonify({'success': True, 'message': 'Password reset successful.'})
+        else:
+            return jsonify({'success': False, 'message': 'Invalid or expired OTP.'})
+    except Exception as e:
+        logging.error(f"Database error in /api/verify-forgot-password-otp: {e}")
+        return jsonify({'success': False, 'message': 'Database connection failed.'}), 500
 
 @app.route('/api/resend-otp', methods=['POST'])
 def resend_otp():
-    data = request.get_json()
-    email = data.get('email')
+    data = request.get_json(silent=True) or {}
+    email = (data.get('email') or '').strip().lower()
 
     if not email:
-        return jsonify({'success': False, 'message': 'Email is required.'})
+        return jsonify({'success': False, 'message': 'Email is required.'}), 400
 
-    user = users_collection.find_one({'email': email})
-    if not user:
-        return jsonify({'success': False, 'message': 'Email not registered.'})
-    
-    otp_code = str(secrets.randbelow(900000) + 100000)
-    otps_collection.delete_many({'email': email})
-    otps_collection.insert_one({
-        'email': email,
-        'otp': otp_code,
-        'expires_at': datetime.now() + timedelta(minutes=5),
-        'purpose': 'password_reset'
-    })
+    try:
+        user = users_collection.find_one({'email': email})
+        if not user:
+            return jsonify({'success': False, 'message': 'Email not registered.'})
+
+        otp_code = str(secrets.randbelow(900000) + 100000)
+        otps_collection.delete_many({'email': email})
+        otps_collection.insert_one({
+            'email': email,
+            'otp': otp_code,
+            'expires_at': datetime.now() + timedelta(minutes=5),
+            'purpose': 'password_reset'
+        })
+    except Exception as e:
+        logging.error(f"Database error in /api/resend-otp: {e}")
+        return jsonify({'success': False, 'message': 'Database connection failed.'}), 500
 
     if send_otp_email(email, otp_code):
         return jsonify({'success': True, 'message': 'A new OTP has been sent to your email.'})

@@ -90,7 +90,8 @@ Open `http://127.0.0.1:5000/` in your browser.
    - **Runtime**: `Python 3`
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `gunicorn app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120`
-4. Add the environment variables from your `.env` file (`GOOGLE_API_KEY`, `SMTP_SERVER`, `SMTP_PORT`, `SMTP_USE_TLS`, `SENDER_EMAIL`, `SENDER_PASSWORD`, `API_KEY_GOV`, `MONGO_URI`, `DB_NAME`) under **Environment**.
+4. Add the environment variables from your `.env` file (`GOOGLE_API_KEY`, `API_KEY_GOV`, `MONGO_URI`, `DB_NAME`, and `SENDER_EMAIL`) under **Environment**.
+   - **Email on Render Free Tier**: Render Free Web Services block outbound SMTP ports (`25`, `465`, `587`), so add either **`BREVO_API_KEY`** (recommended: free tier, uses `SENDER_EMAIL` as the verified sender) or **`RESEND_API_KEY`** (plus optional `RESEND_FROM_EMAIL`). Standard SMTP (`SMTP_SERVER`, `SMTP_PORT`, `SMTP_USE_TLS`, `SENDER_PASSWORD`) is used as a fallback locally or on paid Render plans.
 5. In **MongoDB Atlas → Network Access**, allow `0.0.0.0/0` so Render can connect to your cluster.
 6. Click **Create Web Service**.
 
